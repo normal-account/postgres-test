@@ -441,8 +441,8 @@ CheckpointerMain(char *startup_data, size_t startup_data_len)
 				(flags & CHECKPOINT_CAUSE_XLOG) &&
 				elapsed_secs < CheckPointWarning)
 				ereport(LOG,
-						(errmsg_plural("checkpoints are occurring too frequently (%d second apart)",
-									   "checkpoints are occurring too frequently (%d seconds apart)",
+						(errmsg_plural("checkpoints are occurring too frequently!!! (%d second apart)",
+									   "checkpoints are occurring too frequently!!! (%d seconds apart)",
 									   elapsed_secs,
 									   elapsed_secs),
 						 errhint("Consider increasing the configuration parameter \"%s\".", "max_wal_size")));

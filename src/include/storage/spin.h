@@ -59,11 +59,40 @@
 
 #define SpinLockInit(lock)	S_INIT_LOCK(lock)
 
+#define SpinLockFree(lock)	S_LOCK_FREE(lock)
+
 #define SpinLockAcquire(lock) S_LOCK(lock)
 
 #define SpinLockRelease(lock) S_UNLOCK(lock)
 
-#define SpinLockFree(lock)	S_LOCK_FREE(lock)
+/*#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+
+    #define SpinLockAcquire(lock) \
+        S_LOCK(lock); \
+        if (MyProc && pg_atomic_read_u64(&MyProc->heldSpinCtx) == 0) \
+            pg_atomic_write_u64(&MyProc->heldSpinCtx, (uint64)(uintptr_t) lock)
+
+    #define SpinLockRelease(lock) \
+        if (MyProc && (volatile slock_t *)(uintptr_t) pg_atomic_read_u64(&MyProc->heldSpinCtx) == lock) \
+            pg_atomic_write_u64(&MyProc->heldSpinCtx, 0); \
+        S_UNLOCK(lock)
+#else
+
+    #define SpinLockAcquire(lock) S_LOCK(lock)
+
+    #define SpinLockRelease(lock) S_UNLOCK(lock)
+
+#endif*/
+
+/*#define SpinLockAcquire(lock) \
+    S_LOCK(lock); \
+    pg_compiler_barrier(); \
+    if (MyProc) MyProc->heldSpinCtx = (void*)lock
+
+#define SpinLockRelease(lock)
+    if (MyProc) MyProc->heldSpinCtx = NULL;
+    pg_compiler_barrier();
+   S_UNLOCK(lock)*/
 
 
 extern int	SpinlockSemas(void);

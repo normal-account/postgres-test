@@ -22,12 +22,18 @@
  */
 #include "postgres.h"
 
+#include <fcntl.h>
+#include <errno.h>
+#include <string.h>
+#include <bpf/libbpf.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include "port/pg_bitutils.h"
-#include "storage/lmgr.h"		/* for GetLockNameFromTagType */
-#include "storage/lwlock.h"		/* for GetLWLockIdentifier */
+#include "storage/lmgr.h"
+#include "storage/lwlock.h"
 #include "storage/spin.h"
 #include "utils/wait_event.h"
-
 
 static const char *pgstat_get_wait_activity(WaitEventActivity w);
 static const char *pgstat_get_wait_bufferpin(WaitEventBufferPin w);
@@ -42,6 +48,128 @@ uint32	   *my_wait_event_info = &local_my_wait_event_info;
 
 #define WAIT_EVENT_CLASS_MASK	0xFF000000
 #define WAIT_EVENT_ID_MASK		0x0000FFFF
+
+struct pg_wait_event {
+	uint64_t lock;
+    int32_t pid;
+	int32_t owner_pid;
+    uint32_t event_info;
+    uint8_t is_start;
+    uint8_t is_acquire_event;
+	uint8_t type;
+    uint8_t _pad; // padding for alignment...
+};
+
+struct user_ring_buffer *pg_rb_manager = NULL;
+
+#define MAP_SIZE 262144
+
+static bool init_attempted = false;
+
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+
+static inline int
+lookup_spinlock_owner_pid(volatile void *ctx)
+{
+    if (ProcGlobal == NULL)
+        return 0;
+
+    uint64 want = (uint64)(uintptr_t) ctx;
+
+    for (uint32 pno = 0; pno < ProcGlobal->allProcCount; pno++)
+    {
+        PGPROC *proc = GetPGProcByNumber(pno);
+        int pid = proc->pid;
+        if (pid == 0)
+            continue;
+
+        uint32 d = pg_atomic_read_u32(&proc->heldSpinDepth);
+        if (d == 0)
+            continue;
+        if (d > SPIN_CTX_MAX)
+            d = SPIN_CTX_MAX;
+
+        for (uint32 i = 0; i < d; i++)
+        {
+            uint64 v = pg_atomic_read_u64(&proc->heldSpinCtx[i]);
+            if (v == want)
+                return pid;
+        }
+    }
+    return 0;
+}
+
+void init_bpf_ringbuf(void) {
+	if (init_attempted) return;
+    init_attempted = true;
+
+	if (pg_rb_manager) return;
+    
+
+	elog(LOG, "BPF: PID %d is initializing the ring buffer.", MyProcPid);
+
+    int fd = bpf_obj_get("/sys/fs/bpf/postgres_rb");
+    
+    if (fd < 0) {
+        elog(WARNING, "BPF OBJ GET FAILED! Path: /sys/fs/bpf/postgres_rb. Error: %m");
+        return;
+    }
+
+
+	struct bpf_map_info info = {};
+    __u32 len = sizeof(info);
+
+    if (!bpf_obj_get_info_by_fd(fd, &info, &len))
+	{
+        elog(LOG, "postgres_rb map id=%u type=%u max_entries=%u",
+             info.id, info.type, info.max_entries);
+	}
+	else
+	{
+        elog(LOG, "bpf_obj_get_info_by_fd failed: %m");
+	}
+
+    pg_rb_manager = user_ring_buffer__new(fd, NULL);
+    
+    if (!pg_rb_manager) {
+        elog(WARNING, "libbpf user_ring_buffer__new failed! Error: %m");
+    } else {
+        elog(LOG, "BPF Ringbuf successfully initialized!");
+    }
+    
+    close(fd);
+}
+
+void postgres_bpf_record_wait(uint32_t wait_event_info, volatile void* lock, int is_start, int is_acquire_event, uint8_t type) {
+	if (wait_event_info != WAIT_EVENT_SPIN_DELAY) {
+        return; 
+    }
+
+    struct pg_wait_event *sample;
+    
+    if (unlikely(!pg_rb_manager)) return;
+
+    sample = user_ring_buffer__reserve(pg_rb_manager, sizeof(*sample));
+	
+    if (sample) {
+        sample->pid = MyProcPid;
+        sample->event_info = wait_event_info;
+        sample->is_start = is_start;
+		sample->owner_pid = is_start && !is_acquire_event? lookup_spinlock_owner_pid(lock) : 0;
+		sample->is_acquire_event = is_acquire_event;
+		sample->type = type;
+		sample->lock = (uint64_t)lock;
+
+        //elog(LOG, "Submitting to BPF ringbuf...");
+
+        user_ring_buffer__submit(pg_rb_manager, sample);
+    } else {
+        elog(WARNING, "libbpf user_ring_buffer__reserve failed! Error: %m");
+    }
+}
+
+#endif
+
 
 /*
  * Hash tables for storing custom wait event ids and their names in

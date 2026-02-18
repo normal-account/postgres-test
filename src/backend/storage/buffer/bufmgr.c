@@ -5748,9 +5748,12 @@ LockBufHdr(BufferDesc *desc)
 		/* if it wasn't set before we're OK */
 		if (!(old_buf_state & BM_LOCKED))
 			break;
-		perform_spin_delay(&delayStatus);
+		perform_spin_delay(&delayStatus, desc, 4);
 	}
 	finish_spin_delay(&delayStatus);
+
+	pg_spinlock_owner_on_acquire(desc);
+
 	return old_buf_state | BM_LOCKED;
 }
 
@@ -5773,7 +5776,7 @@ WaitBufHdrUnlocked(BufferDesc *buf)
 
 	while (buf_state & BM_LOCKED)
 	{
-		perform_spin_delay(&delayStatus);
+		perform_spin_delay(&delayStatus, buf, 3);
 		buf_state = pg_atomic_read_u32(&buf->state);
 	}
 

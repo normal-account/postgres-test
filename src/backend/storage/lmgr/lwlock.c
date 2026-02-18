@@ -879,7 +879,7 @@ LWLockWaitListLock(LWLock *lock)
 
 			while (old_state & LW_FLAG_LOCKED)
 			{
-				perform_spin_delay(&delayStatus);
+				perform_spin_delay(&delayStatus, lock, 2);
 				old_state = pg_atomic_read_u32(&lock->state);
 			}
 #ifdef LWLOCK_STATS
@@ -893,6 +893,8 @@ LWLockWaitListLock(LWLock *lock)
 		 * we're attempting to get it again.
 		 */
 	}
+
+	pg_spinlock_owner_on_acquire(lock);
 
 #ifdef LWLOCK_STATS
 	lwstats->spin_delay_count += delays;
@@ -913,6 +915,8 @@ LWLockWaitListUnlock(LWLock *lock)
 	old_state = pg_atomic_fetch_and_u32(&lock->state, ~LW_FLAG_LOCKED);
 
 	Assert(old_state & LW_FLAG_LOCKED);
+
+	pg_spinlock_owner_on_release(lock);
 }
 
 /*

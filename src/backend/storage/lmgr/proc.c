@@ -405,6 +405,13 @@ InitProcess(void)
 	MyProc->waitLock = NULL;
 	MyProc->waitProcLock = NULL;
 	pg_atomic_write_u64(&MyProc->waitStart, 0);
+
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+	pg_atomic_write_u32(&MyProc->heldSpinDepth, 0);
+	for (int i = 0; i < SPIN_CTX_MAX; i++)
+		pg_atomic_write_u64(&MyProc->heldSpinCtx[i], 0);
+#endif
+
 #ifdef USE_ASSERT_CHECKING
 	{
 		int			i;

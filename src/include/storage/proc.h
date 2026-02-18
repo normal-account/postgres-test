@@ -306,6 +306,14 @@ struct PGPROC
 	PGPROC	   *lockGroupLeader;	/* lock group leader, if I'm a member */
 	dlist_head	lockGroupMembers;	/* list of members, if I'm a leader */
 	dlist_node	lockGroupLink;	/* my member link, if I'm a member */
+
+
+	#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+		#define SPIN_CTX_MAX 1000
+		
+		pg_atomic_uint32 heldSpinDepth;
+		pg_atomic_uint64 heldSpinCtx[SPIN_CTX_MAX];
+	#endif
 };
 
 /* NOTE: "typedef struct PGPROC PGPROC" appears in storage/lock.h. */
