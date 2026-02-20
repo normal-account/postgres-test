@@ -361,6 +361,8 @@ extern uint32 LockBufHdr(BufferDesc *desc);
 static inline void
 UnlockBufHdr(BufferDesc *desc, uint32 buf_state)
 {
+	pg_spinlock_owner_on_release(desc);
+
 	pg_write_barrier();
 	pg_atomic_write_u32(&desc->state, buf_state & (~BM_LOCKED));
 }

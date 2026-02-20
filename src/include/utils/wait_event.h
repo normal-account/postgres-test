@@ -26,12 +26,21 @@
 #define PG_WAIT_IO					0x0A000000U
 #define PG_WAIT_INJECTIONPOINT		0x0B000000U
 
-/* enums for wait events */
+// enums for wait events
 #include "utils/wait_event_types.h"
+#include "utils/elog.h"
+#include "miscadmin.h"
+#include "storage/proc.h"
+#include "storage/procsignal.h"
+#include "utils/backend_status.h"
+#include "pgstat.h"
 
 extern const char *pgstat_get_wait_event(uint32 wait_event_info);
 extern const char *pgstat_get_wait_event_type(uint32 wait_event_info);
 static inline void pgstat_report_wait_start(uint32 wait_event_info);
+static inline void postgres_bpf_record_wait_start(uint32 wait_event_info, volatile void* lock, uint8_t type);
+static inline void postgres_bpf_record_acquire(volatile void* lock, bool success);
+static inline void postgres_bpf_record_release(volatile void* lock, bool success);
 static inline void pgstat_report_wait_end(void);
 extern void pgstat_set_wait_event_storage(uint32 *wait_event_info);
 extern void pgstat_reset_wait_event_storage(void);
@@ -62,6 +71,10 @@ extern void WaitEventCustomShmemInit(void);
 extern Size WaitEventCustomShmemSize(void);
 extern char **GetWaitEventCustomNames(uint32 classId, int *nwaitevents);
 
+extern void postgres_bpf_record_wait(uint32 wait_event_info, volatile void* lock, int is_start, int is_acquire_event, uint8_t type);
+extern void init_bpf_ringbuf(void);
+extern struct user_ring_buffer *pg_rb_manager;
+extern void *bpf_rb_mem;
 /* ----------
  * pgstat_report_wait_start() -
  *
@@ -91,6 +104,64 @@ pgstat_report_wait_start(uint32 wait_event_info)
 	*(volatile uint32 *) my_wait_event_info = wait_event_info;
 }
 
+static inline void
+postgres_bpf_record_wait_start(uint32 wait_event_info, volatile void* lock, uint8_t type)
+{
+
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+	if (MyBackendType != B_BACKEND) {
+        return; 
+    }
+
+	if (unlikely(pg_rb_manager == NULL)) {
+        elog(LOG, "Attempting to initialize BPF ringbuf...");
+        init_bpf_ringbuf();
+        if (pg_rb_manager) {
+            elog(LOG, "BPF ringbuf initialized successfully!");
+        } else {
+            elog(WARNING, "Failed to initialize BPF ringbuf (map not found?)");
+        }
+    }
+
+    if (likely(pg_rb_manager != NULL)) {
+       postgres_bpf_record_wait(wait_event_info, lock, 1, 0, type);
+    }
+#endif
+}
+
+static inline void postgres_bpf_record_acquire(volatile void* lock, bool success)
+{
+
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+	if (MyBackendType != B_BACKEND) {
+        return; 
+    }
+
+	if (unlikely(pg_rb_manager == NULL)) {
+        elog(LOG, "Attempting to initialize BPF ringbuf...");
+        init_bpf_ringbuf();
+        if (pg_rb_manager) {
+            elog(LOG, "BPF ringbuf initialized successfully!");
+        } else {
+            elog(WARNING, "Failed to initialize BPF ringbuf (map not found?)");
+        }
+    }
+
+    if (likely(pg_rb_manager != NULL)) {
+       postgres_bpf_record_wait(WAIT_EVENT_SPIN_DELAY, lock, 1, 1, (uint8_t)success);
+    }
+#endif
+}
+
+static inline void postgres_bpf_record_release(volatile void* lock, bool success)
+{
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+    if (likely(pg_rb_manager != NULL)) {
+       postgres_bpf_record_wait(WAIT_EVENT_SPIN_DELAY, lock, 0, 1, (uint8_t)success);
+    }
+#endif
+}
+
 /* ----------
  * pgstat_report_wait_end() -
  *
@@ -100,9 +171,15 @@ pgstat_report_wait_start(uint32 wait_event_info)
 static inline void
 pgstat_report_wait_end(void)
 {
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+    if (likely(pg_rb_manager != NULL)) {
+		postgres_bpf_record_wait(*my_wait_event_info, NULL, 0, 0, 0);
+	}
+#endif
+
 	/* see pgstat_report_wait_start() */
 	*(volatile uint32 *) my_wait_event_info = 0;
-}
 
+}
 
 #endif							/* WAIT_EVENT_H */

@@ -840,8 +840,12 @@ init_spin_delay(SpinDelayStatus *status,
 	status->func = func;
 }
 
+extern void pg_spinlock_owner_on_acquire(volatile void *lock);
+
+extern void pg_spinlock_owner_on_release(volatile void *lock);
+
 #define init_local_spin_delay(status) init_spin_delay(status, __FILE__, __LINE__, __func__)
-extern void perform_spin_delay(SpinDelayStatus *status);
+extern void perform_spin_delay(SpinDelayStatus *status, volatile void *lock, uint8_t type);
 extern void finish_spin_delay(SpinDelayStatus *status);
 
 #endif	 /* S_LOCK_H */

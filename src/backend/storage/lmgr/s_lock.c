@@ -104,10 +104,12 @@ s_lock(volatile slock_t *lock, const char *file, int line, const char *func)
 
 	while (TAS_SPIN(lock))
 	{
-		perform_spin_delay(&delayStatus);
+		perform_spin_delay(&delayStatus, lock, 1);
 	}
 
 	finish_spin_delay(&delayStatus);
+
+	pg_spinlock_owner_on_acquire(lock);
 
 	return delayStatus.delays;
 }
@@ -122,14 +124,69 @@ s_unlock(volatile slock_t *lock)
 #else
 	*lock = 0;
 #endif
+
+	pg_spinlock_owner_on_release(lock);
 }
 #endif
+
+void
+pg_spinlock_owner_on_acquire(volatile void *ctx)
+{
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+    if (MyProc == NULL)
+        return;
+
+    uint32 d = pg_atomic_read_u32(&MyProc->heldSpinDepth);
+    if (d >= SPIN_CTX_MAX)
+        return;
+
+    pg_atomic_write_u64(&MyProc->heldSpinCtx[d], (uint64)(uintptr_t) ctx);
+    pg_write_barrier();
+    pg_atomic_write_u32(&MyProc->heldSpinDepth, d + 1);
+#endif
+}
+
+pg_spinlock_owner_on_release(volatile void *ctx)
+{
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+    if (MyProc == NULL)
+        return;
+
+    uint64 want = (uint64)(uintptr_t) ctx;
+
+    uint32 d = pg_atomic_read_u32(&MyProc->heldSpinDepth);
+    if (d == 0)
+        return;
+
+    uint32 top = d - 1;
+    uint64 topv = pg_atomic_read_u64(&MyProc->heldSpinCtx[top]);
+
+    if (topv == want)
+    {
+        pg_write_barrier();
+        pg_atomic_write_u32(&MyProc->heldSpinDepth, top);
+        return;
+    }
+
+    for (uint32 i = 0; i < top; i++)
+    {
+        uint64 v = pg_atomic_read_u64(&MyProc->heldSpinCtx[i]);
+        if (v == want)
+        {
+            pg_atomic_write_u64(&MyProc->heldSpinCtx[i], topv);
+            pg_write_barrier();
+            pg_atomic_write_u32(&MyProc->heldSpinDepth, top);
+            return;
+        }
+    }
+#endif
+}
 
 /*
  * Wait while spinning on a contended spinlock.
  */
 void
-perform_spin_delay(SpinDelayStatus *status)
+perform_spin_delay(SpinDelayStatus *status, volatile void *lock, uint8_t type)
 {
 	/* CPU-specific delay each time through the loop */
 	SPIN_DELAY();
@@ -151,8 +208,12 @@ perform_spin_delay(SpinDelayStatus *status)
 		 * We might want to report something more granular at some point, but
 		 * this is better than nothing.
 		 */
+
+		postgres_bpf_record_wait_start(WAIT_EVENT_SPIN_DELAY, lock, type);
 		pgstat_report_wait_start(WAIT_EVENT_SPIN_DELAY);
+
 		pg_usleep(status->cur_delay);
+
 		pgstat_report_wait_end();
 
 #if defined(S_LOCK_TEST)
