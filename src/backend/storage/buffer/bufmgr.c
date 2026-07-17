@@ -5752,7 +5752,7 @@ LockBufHdr(BufferDesc *desc)
 	}
 	finish_spin_delay(&delayStatus);
 
-	pg_spinlock_owner_on_acquire(desc);
+	//pg_spinlock_owner_on_acquire(desc);
 
 	return old_buf_state | BM_LOCKED;
 }

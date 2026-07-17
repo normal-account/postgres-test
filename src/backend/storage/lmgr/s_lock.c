@@ -109,7 +109,7 @@ s_lock(volatile slock_t *lock, const char *file, int line, const char *func)
 
 	finish_spin_delay(&delayStatus);
 
-	pg_spinlock_owner_on_acquire(lock);
+	//pg_spinlock_owner_on_acquire(lock);
 
 	return delayStatus.delays;
 }
@@ -125,7 +125,8 @@ s_unlock(volatile slock_t *lock)
 	*lock = 0;
 #endif
 
-	pg_spinlock_owner_on_release(lock);
+
+	//pg_spinlock_owner_on_release(lock);
 }
 #endif
 
@@ -133,57 +134,72 @@ void
 pg_spinlock_owner_on_acquire(volatile void *ctx)
 {
 #ifdef ENABLE_SPINLOCK_OWNER_TRACKING
-    if (MyProc == NULL)
-        return;
+	if (MyProc == NULL)
+	{
+		//elog(LOG, "Spinlock acquire: MyProc is NULL");
+		return;
+	}
 
-    uint32 d = pg_atomic_read_u32(&MyProc->heldSpinDepth);
-    if (d >= SPIN_CTX_MAX)
-        return;
+	uint32		d = pg_atomic_read_u32(&MyProc->heldSpinDepth);
 
-    pg_atomic_write_u64(&MyProc->heldSpinCtx[d], (uint64)(uintptr_t) ctx);
-    pg_write_barrier();
-    pg_atomic_write_u32(&MyProc->heldSpinDepth, d + 1);
+	if (d >= SPIN_CTX_MAX)
+	{
+		//elog(LOG, "Spinlock acquire: SPIN_CTX_MAX reached");
+		return;
+	}
+
+	pg_atomic_write_u64(&MyProc->heldSpinCtx[d], (uint64) (uintptr_t) ctx);
+	pg_write_barrier();
+	pg_atomic_write_u32(&MyProc->heldSpinDepth, d + 1);
+
+	//elog(LOG, "spinlock acquired: pid=%d lock=%p depth=%u",
+		 //MyProcPid, (void *) ctx, d + 1);
 #endif
 }
 
 pg_spinlock_owner_on_release(volatile void *ctx)
 {
 #ifdef ENABLE_SPINLOCK_OWNER_TRACKING
-    if (MyProc == NULL)
-        return;
+	if (MyProc == NULL)
+		return;
 
-    uint64 want = (uint64)(uintptr_t) ctx;
+	uint64		want = (uint64) (uintptr_t) ctx;
+	uint32		d = pg_atomic_read_u32(&MyProc->heldSpinDepth);
 
-    uint32 d = pg_atomic_read_u32(&MyProc->heldSpinDepth);
-    if (d == 0)
-        return;
+	if (d == 0)
+		return;
 
-    uint32 top = d - 1;
-    uint64 topv = pg_atomic_read_u64(&MyProc->heldSpinCtx[top]);
+	uint32		top = d - 1;
+	uint64		topv = pg_atomic_read_u64(&MyProc->heldSpinCtx[top]);
 
-    /* Fast path: stack top matches */
-    if (topv == want)
-    {
-        pg_write_barrier();
-        pg_atomic_write_u32(&MyProc->heldSpinDepth, top);
-        return;
-    }
+	/* Fast path: stack top matches */
+	if (topv == want)
+	{
+		pg_write_barrier();
+		pg_atomic_write_u32(&MyProc->heldSpinDepth, top);
+		//elog(LOG, "spinlock released: pid=%d lock=%p depth=%u",
+			 //MyProcPid, (void *) ctx, top);
+		return;
+	}
 
-    /* Slow path: search for ctx and remove by swapping with top */
-    for (uint32 i = 0; i < top; i++)
-    {
-        uint64 v = pg_atomic_read_u64(&MyProc->heldSpinCtx[i]);
-        if (v == want)
-        {
-            /* Move top into i, then drop depth */
-            pg_atomic_write_u64(&MyProc->heldSpinCtx[i], topv);
-            pg_write_barrier();
-            pg_atomic_write_u32(&MyProc->heldSpinDepth, top);
-            return;
-        }
-    }
+	/* Slow path: search for ctx and remove by swapping with top */
+	for (uint32 i = 0; i < top; i++)
+	{
+		uint64		v = pg_atomic_read_u64(&MyProc->heldSpinCtx[i]);
 
-    /* Not found: ignore (prototype-friendly). */
+		if (v == want)
+		{
+			/* Move top into i, then drop depth */
+			pg_atomic_write_u64(&MyProc->heldSpinCtx[i], topv);
+			pg_write_barrier();
+			pg_atomic_write_u32(&MyProc->heldSpinDepth, top);
+			//elog(LOG, "spinlock released: pid=%d lock=%p depth=%u",
+				 //MyProcPid, (void *) ctx, top);
+			return;
+		}
+	}
+
+	/* Not found: ignore (prototype-friendly). */
 #endif
 }
 

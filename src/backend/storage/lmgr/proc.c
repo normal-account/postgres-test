@@ -50,6 +50,7 @@
 #include "storage/procsignal.h"
 #include "storage/spin.h"
 #include "storage/standby.h"
+#include "utils/wait_event.h"
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 
@@ -81,6 +82,9 @@ PGPROC	   *PreparedXactProcs = NULL;
 
 /* If we are waiting for a lock, this points to the associated LOCALLOCK */
 static LOCALLOCK *lockAwaited = NULL;
+
+static int32 GetRelationLockOwnerPid(LOCK *lock, LOCKMODE lockmode,
+									 LockMethod lockMethodTable);
 
 static DeadLockState deadlock_state = DS_NOT_YET_CHECKED;
 
@@ -730,6 +734,37 @@ IsWaitingForLock(void)
 	return true;
 }
 
+static int32
+GetRelationLockOwnerPid(LOCK *lock, LOCKMODE lockmode,
+						LockMethod lockMethodTable)
+{
+	LOCKMASK	conflictMask = lockMethodTable->conflictTab[lockmode];
+	dlist_iter	proclock_iter;
+	PGPROC	   *leader = MyProc->lockGroupLeader;
+
+	if (LOCK_LOCKTAG(*lock) != LOCKTAG_RELATION)
+		return 0;
+
+	dlist_foreach(proclock_iter, &lock->procLocks)
+	{
+		PROCLOCK   *otherproclock =
+			dlist_container(PROCLOCK, lockLink, proclock_iter.cur);
+		PGPROC	   *otherproc = otherproclock->tag.myProc;
+
+		if (otherproc == MyProc)
+			continue;
+
+		if (leader != NULL && otherproclock->groupLeader == leader)
+			continue;
+
+		if ((otherproclock->holdMask & conflictMask) != 0 &&
+			otherproc->pid != 0)
+			return otherproc->pid;
+	}
+
+	return 0;
+}
+
 /*
  * Cancel any pending wait for lock, when aborting a transaction, and revert
  * any strong lock count acquisition for a lock being acquired.
@@ -743,6 +778,8 @@ LockErrorCleanup(void)
 {
 	LWLock	   *partitionLock;
 	DisableTimeoutParams timeouts[2];
+	LOCKTAG		wait_locktag;
+	LOCKMODE	wait_lockmode;
 
 	HOLD_INTERRUPTS();
 
@@ -790,9 +827,13 @@ LockErrorCleanup(void)
 			GrantAwaitedLock();
 	}
 
+	wait_locktag = lockAwaited->tag.lock;
+	wait_lockmode = lockAwaited->tag.mode;
+
 	lockAwaited = NULL;
 
 	LWLockRelease(partitionLock);
+	postgres_bpf_record_relation_wait_end(&wait_locktag, wait_lockmode);
 
 	RESUME_INTERRUPTS();
 }
@@ -1091,6 +1132,7 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 	bool		logged_recovery_conflict = false;
 	ProcWaitStatus myWaitStatus;
 	PGPROC	   *leader = MyProc->lockGroupLeader;
+	int32		relation_lock_owner_pid = 0;
 
 	/*
 	 * If group locking is in use, locks held by members of my locking group
@@ -1224,6 +1266,8 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 
 	/* mark that we are waiting for a lock */
 	lockAwaited = locallock;
+	relation_lock_owner_pid = GetRelationLockOwnerPid(lock, lockmode,
+													  lockMethodTable);
 
 	/*
 	 * Release the lock table's partition lock.
@@ -1234,6 +1278,8 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 	 * LockErrorCleanup will clean up if cancel/die happens.
 	 */
 	LWLockRelease(partitionLock);
+	postgres_bpf_record_relation_wait_start(&locallock->tag.lock, lockmode,
+											relation_lock_owner_pid);
 
 	/*
 	 * Also, now that we will successfully clean up after an ereport, it's
@@ -1647,6 +1693,8 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 		LogRecoveryConflict(PROCSIG_RECOVERY_CONFLICT_LOCK,
 							standbyWaitStart, GetCurrentTimestamp(),
 							NULL, false);
+
+	postgres_bpf_record_relation_wait_end(&locallock->tag.lock, lockmode);
 
 	/*
 	 * Re-acquire the lock table's partition lock.  We have to do this to hold

@@ -61,9 +61,23 @@
 
 #define SpinLockFree(lock)	S_LOCK_FREE(lock)
 
-#define SpinLockAcquire(lock) S_LOCK(lock)
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+#define SpinLockAcquire(lock) \
+	do { \
+		S_LOCK(lock); \
+		pg_spinlock_owner_on_acquire(lock); \
+	} while (0)
 
-#define SpinLockRelease(lock) S_UNLOCK(lock)
+#define SpinLockRelease(lock) \
+	do { \
+		S_UNLOCK(lock); \
+		pg_spinlock_owner_on_release(lock); \
+	} while (0)
+#else
+//#define SpinLockAcquire(lock) S_LOCK(lock)
+
+//#define SpinLockRelease(lock) S_UNLOCK(lock)
+#endif
 
 /*#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
 

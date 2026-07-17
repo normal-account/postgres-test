@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <string.h>
+#include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -140,8 +141,13 @@ void init_bpf_ringbuf(void) {
     close(fd);
 }
 
-void postgres_bpf_record_wait(uint32_t wait_event_info, volatile void* lock, int is_start, int is_acquire_event, uint8_t type) {
-	if (wait_event_info != WAIT_EVENT_SPIN_DELAY) {
+void
+postgres_bpf_record_wait_with_owner(uint32_t wait_event_info, uint64_t lock,
+									int is_start, int is_acquire_event,
+									uint8_t type, int32_t owner_pid)
+{
+	if (wait_event_info != WAIT_EVENT_SPIN_DELAY &&
+		wait_event_info != (PG_WAIT_LOCK | LOCKTAG_RELATION)) {
         return; 
     }
 
@@ -155,10 +161,10 @@ void postgres_bpf_record_wait(uint32_t wait_event_info, volatile void* lock, int
         sample->pid = MyProcPid;
         sample->event_info = wait_event_info;
         sample->is_start = is_start;
-		sample->owner_pid = is_start && !is_acquire_event? lookup_spinlock_owner_pid(lock) : 0;
+		sample->owner_pid = owner_pid;
 		sample->is_acquire_event = is_acquire_event;
 		sample->type = type;
-		sample->lock = (uint64_t)lock;
+		sample->lock = lock;
 
         //elog(LOG, "Submitting to BPF ringbuf...");
 
@@ -166,6 +172,27 @@ void postgres_bpf_record_wait(uint32_t wait_event_info, volatile void* lock, int
     } else {
         elog(WARNING, "libbpf user_ring_buffer__reserve failed! Error: %m");
     }
+}
+
+void
+postgres_bpf_record_wait(uint32_t wait_event_info, volatile void* lock,
+						 int is_start, int is_acquire_event, uint8_t type)
+{
+	int32_t owner_pid = 0;
+	uint64_t lock_key = (uint64_t)(uintptr_t) lock;
+
+	if (wait_event_info != WAIT_EVENT_SPIN_DELAY)
+		return;
+
+	if (wait_event_info == WAIT_EVENT_SPIN_DELAY &&
+		is_start && !is_acquire_event)
+	{
+		owner_pid = lookup_spinlock_owner_pid(lock);
+		//elog(LOG, "Looked up owner pid: %d", owner_pid);
+	}
+
+	postgres_bpf_record_wait_with_owner(wait_event_info, lock_key, is_start,
+										is_acquire_event, type, owner_pid);
 }
 
 #endif

@@ -47,6 +47,7 @@
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
 #include "utils/resowner.h"
+#include "utils/wait_event.h"
 
 
 /* This configuration variable is used to set the lock table size */
@@ -955,6 +956,7 @@ LockAcquireExtended(const LOCKTAG *locktag,
 			locallock->lock = NULL;
 			locallock->proclock = NULL;
 			GrantLockLocal(locallock, owner);
+			postgres_bpf_record_relation_acquire(locktag, lockmode);
 			return LOCKACQUIRE_OK;
 		}
 	}
@@ -1165,6 +1167,8 @@ LockAcquireExtended(const LOCKTAG *locktag,
 		LogAccessExclusiveLock(locktag->locktag_field1,
 							   locktag->locktag_field2);
 	}
+
+	postgres_bpf_record_relation_acquire(locktag, lockmode);
 
 	return LOCKACQUIRE_OK;
 }
@@ -2080,6 +2084,7 @@ LockRelease(const LOCKTAG *locktag, LOCKMODE lockmode, bool sessionLock)
 		LWLockRelease(&MyProc->fpInfoLock);
 		if (released)
 		{
+			postgres_bpf_record_relation_release(locktag, lockmode);
 			RemoveLocalLock(locallock);
 			return true;
 		}
@@ -2152,6 +2157,8 @@ LockRelease(const LOCKTAG *locktag, LOCKMODE lockmode, bool sessionLock)
 				wakeupNeeded);
 
 	LWLockRelease(partitionLock);
+
+	postgres_bpf_record_relation_release(locktag, lockmode);
 
 	RemoveLocalLock(locallock);
 	return true;
@@ -2297,6 +2304,8 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
 			relid = locallock->tag.lock.locktag_field2;
 			if (FastPathUnGrantRelationLock(relid, lockmode))
 			{
+				postgres_bpf_record_relation_release(&locallock->tag.lock,
+													 lockmode);
 				RemoveLocalLock(locallock);
 				continue;
 			}
@@ -2411,8 +2420,11 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
 			for (i = 1; i <= numLockModes; i++)
 			{
 				if (proclock->releaseMask & LOCKBIT_ON(i))
+				{
 					wakeupNeeded |= UnGrantLock(lock, i, proclock,
 												lockMethodTable);
+					postgres_bpf_record_relation_release(&lock->tag, i);
+				}
 			}
 			Assert((lock->nRequested >= 0) && (lock->nGranted >= 0));
 			Assert(lock->nGranted <= lock->nRequested);
@@ -3176,6 +3188,9 @@ LockRefindAndRelease(LockMethod lockMethodTable, PGPROC *proc,
 				wakeupNeeded);
 
 	LWLockRelease(partitionLock);
+
+	if (proc == MyProc)
+		postgres_bpf_record_relation_release(locktag, lockmode);
 
 	/*
 	 * Decrement strong lock count.  This logic is needed only for 2PC.

@@ -894,7 +894,7 @@ LWLockWaitListLock(LWLock *lock)
 		 */
 	}
 
-	pg_spinlock_owner_on_acquire(lock);
+	//pg_spinlock_owner_on_acquire(lock);
 
 #ifdef LWLOCK_STATS
 	lwstats->spin_delay_count += delays;
@@ -916,7 +916,7 @@ LWLockWaitListUnlock(LWLock *lock)
 
 	Assert(old_state & LW_FLAG_LOCKED);
 
-	pg_spinlock_owner_on_release(lock);
+	//pg_spinlock_owner_on_release(lock);
 }
 
 /*

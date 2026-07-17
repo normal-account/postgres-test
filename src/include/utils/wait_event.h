@@ -38,6 +38,15 @@ extern const char *pgstat_get_wait_event(uint32 wait_event_info);
 extern const char *pgstat_get_wait_event_type(uint32 wait_event_info);
 static inline void pgstat_report_wait_start(uint32 wait_event_info);
 static inline void postgres_bpf_record_wait_start(uint32 wait_event_info, volatile void* lock, uint8_t type);
+static inline void postgres_bpf_record_relation_wait_start(const LOCKTAG *locktag,
+														   LOCKMODE lockmode,
+														   int32 owner_pid);
+static inline void postgres_bpf_record_relation_wait_end(const LOCKTAG *locktag,
+														 LOCKMODE lockmode);
+static inline void postgres_bpf_record_relation_acquire(const LOCKTAG *locktag,
+														LOCKMODE lockmode);
+static inline void postgres_bpf_record_relation_release(const LOCKTAG *locktag,
+														LOCKMODE lockmode);
 static inline void postgres_bpf_record_acquire(volatile void* lock, bool success);
 static inline void postgres_bpf_record_release(volatile void* lock, bool success);
 static inline void pgstat_report_wait_end(void);
@@ -71,6 +80,8 @@ extern Size WaitEventCustomShmemSize(void);
 extern char **GetWaitEventCustomNames(uint32 classId, int *nwaitevents);
 
 extern void postgres_bpf_record_wait(uint32 wait_event_info, volatile void* lock, int is_start, int is_acquire_event, uint8_t type);
+extern void postgres_bpf_record_wait_with_owner(uint32 wait_event_info, uint64 lock, int is_start,
+												int is_acquire_event, uint8_t type, int32 owner_pid);
 extern void init_bpf_ringbuf(void);
 extern struct user_ring_buffer *pg_rb_manager;
 extern void *bpf_rb_mem;
@@ -126,6 +137,72 @@ postgres_bpf_record_wait_start(uint32 wait_event_info, volatile void* lock, uint
        postgres_bpf_record_wait(wait_event_info, lock, 1, 0, type);
     }
 #endif
+}
+
+static inline uint64
+postgres_bpf_relation_lock_key(const LOCKTAG *locktag)
+{
+	return ((uint64) locktag->locktag_field1 << 32) | locktag->locktag_field2;
+}
+
+static inline void
+postgres_bpf_record_relation_event(const LOCKTAG *locktag, LOCKMODE lockmode,
+								   int is_start, int is_acquire_event,
+								   int32 owner_pid)
+{
+#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
+	if (locktag->locktag_lockmethodid != DEFAULT_LOCKMETHOD ||
+		locktag->locktag_type != LOCKTAG_RELATION)
+		return;
+
+	if (MyBackendType != B_BACKEND)
+		return;
+
+	if (unlikely(pg_rb_manager == NULL) && !is_start)
+		return;
+
+	if (unlikely(pg_rb_manager == NULL))
+	{
+		elog(LOG, "Attempting to initialize BPF ringbuf...");
+		init_bpf_ringbuf();
+		if (pg_rb_manager)
+			elog(LOG, "BPF ringbuf initialized successfully!");
+		else
+			elog(WARNING, "Failed to initialize BPF ringbuf (map not found?)");
+	}
+
+	if (likely(pg_rb_manager != NULL))
+		postgres_bpf_record_wait_with_owner(PG_WAIT_LOCK | LOCKTAG_RELATION,
+											postgres_bpf_relation_lock_key(locktag),
+											is_start, is_acquire_event,
+											(uint8_t) lockmode, owner_pid);
+#endif
+}
+
+static inline void
+postgres_bpf_record_relation_wait_start(const LOCKTAG *locktag,
+										LOCKMODE lockmode,
+										int32 owner_pid)
+{
+	postgres_bpf_record_relation_event(locktag, lockmode, 1, 0, owner_pid);
+}
+
+static inline void
+postgres_bpf_record_relation_wait_end(const LOCKTAG *locktag, LOCKMODE lockmode)
+{
+	postgres_bpf_record_relation_event(locktag, lockmode, 0, 0, 0);
+}
+
+static inline void
+postgres_bpf_record_relation_acquire(const LOCKTAG *locktag, LOCKMODE lockmode)
+{
+	postgres_bpf_record_relation_event(locktag, lockmode, 1, 1, 0);
+}
+
+static inline void
+postgres_bpf_record_relation_release(const LOCKTAG *locktag, LOCKMODE lockmode)
+{
+	postgres_bpf_record_relation_event(locktag, lockmode, 0, 1, 0);
 }
 
 static inline void postgres_bpf_record_acquire(volatile void* lock, bool success)
